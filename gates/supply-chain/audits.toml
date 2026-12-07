@@ -1,4 +1,14 @@
 
 # cargo-vet audits file
 
-[audits]
+[[audits.pin-project-lite]]
+who = "Ferrofin fork maintainers"
+criteria = "safe-to-deploy"
+delta = "0.2.17 -> 0.2.19"
+notes = "Read the full non-test diff (src/lib.rs, Cargo.toml, CHANGELOG.md). Macro-only hardening of PinnedDrop and project_replace parsing (rejects an incorrect Drop impl, mismatched PinnedDrop types and unsupported trait names). No build script, no I/O, no new runtime dependencies (the dev-dependency swap does not ship); the new unsafe-trait marker is compile-time only. Published by the crate owner's GitHub Actions release workflow."
+
+[[audits.serde_json]]
+who = "Ferrofin fork maintainers"
+criteria = "safe-to-deploy"
+delta = "1.0.154 -> 1.0.157"
+notes = "Read the full non-test diff (build.rs, src/de.rs, error.rs, lib.rs, number.rs, raw.rs, read.rs, value/mod.rs, manifests). Fixes RawValue validation (RawValue now parsed and checked on construction from strings and maps; leading or trailing whitespace and nested RawValue rejected) and the nesting-depth bypass through the RawValue token. build.rs only writes a generated module into OUT_DIR (no network, no process spawning). Value Display now buffers whole serializer writes before one unchecked UTF-8 write, as before. No new runtime dependencies. Published by the crate owner."
