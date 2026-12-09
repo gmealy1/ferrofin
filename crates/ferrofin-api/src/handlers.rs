@@ -2495,6 +2495,17 @@ pub const VERIFIED_SUBSYSTEMS: &[VerifiedSubsystem] = &[
              that shape, and deleted with the play session's jobs at its stop or with the job \
              once it sits idle past its ping timeout. Upstream's kept files pass to the job \
              it starts on the same output (gl-1942).",
+            "A static stream of a shortcut item (a video .strm) needs a caller, whatever the \
+             shortcut names, where upstream's action is anonymous and fetches the URL \
+             (GetStaticRemoteStreamResult) or serves the file's text; the exception to the \
+             anonymous static read above. A caller is a user with access to the item that \
+             owns the served source, or an API key. Redirects from the remote target are \
+             followed by hand, up to MAX_REDIRECTS, and a hop to a loopback, link-local, \
+             private or otherwise internal address is refused, where upstream's handler \
+             follows any redirect and has no address filter; the connection goes to the \
+             address that was checked, and the first URL is fetched as written. The \
+             connect (10 s) and the idle body read (30 s) are bounded; the wait for \
+             response headers keeps the client timeout.",
         ],
     },
     VerifiedSubsystem {

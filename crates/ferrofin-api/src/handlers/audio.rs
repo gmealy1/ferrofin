@@ -57,7 +57,7 @@ async fn get_audio_stream(
         req.media_source_id.as_deref(),
     )
     .await?;
-    static_or_transcode(&state, item_id, true, req, request).await
+    static_or_transcode(&state, &auth, item_id, true, req, request).await
 }
 
 /// The extension route has the same Static=false default as the bare route.
@@ -85,7 +85,7 @@ async fn get_audio_stream_by_container(
         req.media_source_id.as_deref(),
     )
     .await?;
-    static_or_transcode(&state, item_id, true, req, request).await
+    static_or_transcode(&state, &auth, item_id, true, req, request).await
 }
 
 /// The query parameters `GET /Audio/{itemId}/universal` accepts

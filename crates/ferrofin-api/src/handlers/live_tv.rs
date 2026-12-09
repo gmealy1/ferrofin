@@ -2782,6 +2782,7 @@ mod tests {
             is_infinite_stream: false,
             user_agent: None,
             container: None,
+            owner_id: None,
         };
 
         let response = serve_static_source(

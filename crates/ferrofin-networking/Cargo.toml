@@ -18,6 +18,7 @@ fancy-regex.workspace = true
 percent-encoding.workspace = true
 tracing.workspace = true
 tokio.workspace = true
+async-trait.workspace = true
 
 [dev-dependencies]
 # Paused-clock tests of the network-change wait (tokio::time::pause).
