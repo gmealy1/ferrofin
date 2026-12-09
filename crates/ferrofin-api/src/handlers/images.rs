@@ -1199,7 +1199,8 @@ async fn image_info_dto(
 /// Serves a by-name item's image after resolving it by kind + name.
 ///
 /// The shared body of the Genres/Studios/Persons/Artists/`MusicGenres` image
-/// routes. A missing by-name item is a `404`.
+/// routes. A missing by-name item is a `404`; the lookup is read-only, so an
+/// anonymous request never creates an item or folder.
 async fn serve_named_image(
     state: &AppState,
     kind: BaseItemKind,
@@ -1211,7 +1212,7 @@ async fn serve_named_image(
 ) -> Result<Response, ApiError> {
     let item = state
         .library
-        .get_named_item(kind, name)
+        .find_named_item(kind, name)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("{kind:?} {name}")))?;
     let item_id = Uuid::parse_str(&item.id)

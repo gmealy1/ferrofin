@@ -375,6 +375,14 @@ impl LibraryManager for StubLibrary {
         Ok((name == "Drama").then(|| item_entity(GENRE_ID, "Drama", "Genre")))
     }
 
+    async fn find_named_item(
+        &self,
+        _kind: BaseItemKind,
+        name: &str,
+    ) -> Result<Option<BaseItemEntity>, ServiceError> {
+        Ok((name == "Drama").then(|| item_entity(GENRE_ID, "Drama", "Genre")))
+    }
+
     async fn query_items(
         &self,
         _q: &ferrofin_traits::options::InternalItemsQuery,
