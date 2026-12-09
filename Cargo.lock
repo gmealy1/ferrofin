@@ -1789,6 +1789,7 @@ dependencies = [
 name = "ferrofin-networking"
 version = "0.4.1"
 dependencies = [
+ "async-trait",
  "fancy-regex",
  "ferrofin-model",
  "ferrofin-util",
