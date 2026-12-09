@@ -52,7 +52,7 @@ async fn get_video_stream(
         req.media_source_id.as_deref(),
     )
     .await?;
-    static_or_transcode(&state, item_id, false, req, request).await
+    static_or_transcode(&state, &auth, item_id, false, req, request).await
 }
 
 /// The extension route has the same Static=false default as the bare route.
@@ -80,7 +80,7 @@ async fn get_video_stream_by_container(
         req.media_source_id.as_deref(),
     )
     .await?;
-    static_or_transcode(&state, item_id, false, req, request).await
+    static_or_transcode(&state, &auth, item_id, false, req, request).await
 }
 
 /// Query parameters for `GET /Videos/{itemId}/AdditionalParts`.

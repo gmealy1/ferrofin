@@ -2,6 +2,7 @@
 //!
 //! Modules mirror the C# namespaces they came from:
 //!
+//! - [`destination`] — the address policy of an outbound fetch (no C# counterpart)
 //! - [`net_constants`] / [`net_utils`] — `MediaBrowser.Common.Net`
 //!   (`NetworkConstants` / `NetworkUtils`): RFC address ranges and the pure
 //!   IP/subnet math (CIDR parsing, containment, FQDN/host parsing).
@@ -26,6 +27,7 @@
 //! `ferrofin-core`. HTTP connection racing is handled by reqwest.
 
 pub mod config_keys;
+pub mod destination;
 mod interfaces;
 pub mod known_proxies;
 pub mod logger;
