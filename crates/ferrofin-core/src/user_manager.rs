@@ -140,6 +140,9 @@ pub struct FerrofinUserManager {
     /// reset the password once. Only that provider takes it: another provider
     /// never waits on it. Shared by every clone.
     password_reset_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Wrong PINs redeemed while a PIN was pending, shared by every clone.
+    /// Changed only under `password_reset_lock`.
+    password_reset_failures: Arc<std::sync::Mutex<crate::password_reset::FailureWindow>>,
     /// This server's stable id, stamped onto every [`UserDto.ServerId`] when the
     /// caller does not supply one. The web client keys its per-server api-client
     /// on it and throws (`getApiClient(null)`) if it is missing. Set by the
@@ -429,6 +432,7 @@ impl FerrofinUserManager {
             extension_reset_providers: Arc::default(),
             password_reset_dir: None,
             password_reset_lock: Arc::default(),
+            password_reset_failures: Arc::default(),
             server_id: None,
             activity: None,
             localization: Arc::new(crate::localization_manager::LocalizationManager::default()),
@@ -489,6 +493,13 @@ impl FerrofinUserManager {
     /// work.
     pub(crate) fn password_reset_lock(&self) -> &tokio::sync::Mutex<()> {
         &self.password_reset_lock
+    }
+
+    /// The count of wrong PINs redeemed (see `MAX_FAILED_REDEMPTIONS`).
+    pub(crate) fn password_reset_failures(
+        &self,
+    ) -> &std::sync::Mutex<crate::password_reset::FailureWindow> {
+        &self.password_reset_failures
     }
 
     /// Writes the dashboard's "Password has been changed" entry (upstream's
