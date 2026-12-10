@@ -37,6 +37,11 @@ const PASSWORD_RESET_PREFIX: &str = "passwordreset";
 /// `DefaultPasswordResetProvider` (30 minutes).
 const PIN_TTL_MINUTES: i64 = 30;
 
+/// How many wrong PINs the server accepts, across all callers, before it
+/// deletes every outstanding PIN file. A success resets the count, and the
+/// count expires one PIN lifetime after its first miss.
+pub const MAX_FAILED_REDEMPTIONS: u32 = 5;
+
 /// The on-disk record of an in-progress forgot-password reset.
 ///
 /// Port of C# `DefaultPasswordResetProvider.SerializablePasswordReset`, written
@@ -69,6 +74,138 @@ fn generate_reset_pin() -> String {
 /// Comparison ignores grouping dashes, but preserves case (C# Ordinal).
 fn normalize_pin(pin: &str) -> String {
     pin.replace('-', "")
+}
+
+/// Compares two PINs without stopping at the first differing byte. Only the
+/// lengths may leak, and they are fixed by the PIN format.
+fn pins_equal(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        diff |= usize::from(a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0));
+    }
+    diff == 0
+}
+
+/// Wrong PINs counted while a PIN is pending, with when the first was counted.
+#[derive(Debug, Default)]
+pub(crate) struct FailureWindow {
+    count: u32,
+    started: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl FailureWindow {
+    /// Counts one wrong PIN at `now`, first dropping a count older than a PIN
+    /// lifetime. Returns true when the count has reached `cap`.
+    fn record_miss(&mut self, now: chrono::DateTime<chrono::Utc>, cap: u32) -> bool {
+        if self
+            .started
+            .is_some_and(|s| now - s >= chrono::Duration::minutes(PIN_TTL_MINUTES))
+        {
+            *self = Self::default();
+        }
+        self.started.get_or_insert(now);
+        self.count += 1;
+        self.count >= cap
+    }
+
+    /// Whether the count is at `cap` at `now`, after dropping an old count.
+    fn is_capped(&mut self, now: chrono::DateTime<chrono::Utc>, cap: u32) -> bool {
+        if self
+            .started
+            .is_some_and(|s| now - s >= chrono::Duration::minutes(PIN_TTL_MINUTES))
+        {
+            self.reset();
+        }
+        self.count >= cap
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Decides whether a redemption that `matched` a PIN may go ahead. While the
+/// window is at the cap (a purge failed) a match is answered like a miss and
+/// its file stays until a purge succeeds or the window expires. A miss while a
+/// live PIN is pending is counted through [`on_miss`].
+fn admit(
+    window: &mut FailureWindow,
+    now: chrono::DateTime<chrono::Utc>,
+    cap: u32,
+    matched: bool,
+    live: bool,
+    purge: impl FnOnce() -> Result<(), ServiceError>,
+) -> bool {
+    if matched && !window.is_capped(now, cap) {
+        window.reset();
+        return true;
+    }
+    if live {
+        on_miss(window, now, cap, purge);
+    }
+    false
+}
+
+/// Handles a wrong PIN while a live PIN is pending: counts it and, at the cap,
+/// runs `purge`. The count restarts only when the purge succeeded, so a later
+/// miss retries it; a failed purge is logged and never changes the answer.
+fn on_miss(
+    window: &mut FailureWindow,
+    now: chrono::DateTime<chrono::Utc>,
+    cap: u32,
+    purge: impl FnOnce() -> Result<(), ServiceError>,
+) {
+    if window.record_miss(now, cap) {
+        match purge() {
+            Ok(()) => window.reset(),
+            Err(error) => tracing::warn!(%error, "could not remove the reset PIN files"),
+        }
+    }
+}
+
+/// Deletes every PIN file in `data_dir`.
+fn purge_reset_pins(data_dir: &Path) -> Result<(), ServiceError> {
+    purge_with(data_dir, |path: &Path| std::fs::remove_file(path))
+}
+
+/// [`purge_reset_pins`] with the removal injected. Keeps going after a file it
+/// cannot remove and returns the first error.
+fn purge_with(
+    data_dir: &Path,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<(), ServiceError> {
+    let entries = match std::fs::read_dir(data_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(ServiceError::backend(format!("read reset directory: {e}"))),
+    };
+    let mut first_error = None;
+    for entry in entries {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(e) => {
+                first_error
+                    .get_or_insert_with(|| ServiceError::backend(format!("read reset entry: {e}")));
+                continue;
+            }
+        };
+        let is_pin = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with(PASSWORD_RESET_PREFIX));
+        if is_pin && path.is_file() {
+            match remove(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    first_error.get_or_insert_with(|| {
+                        ServiceError::backend(format!("remove reset record: {e}"))
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// Every username receives the same response shape. Only a known local user
@@ -108,15 +245,17 @@ fn issue_reset_pin(
 
 /// Find matches and purge expired records. Matching files remain until their
 /// password update succeeds, so a failed update does not consume recovery.
+/// Also says whether any unexpired record is pending.
 fn redeem_reset_pins(
     data_dir: &Path,
     entered_pin: &str,
-) -> Result<Vec<(String, PathBuf)>, ServiceError> {
+) -> Result<(Vec<(String, PathBuf)>, bool), ServiceError> {
     let entered = normalize_pin(entered_pin);
     let mut matches = Vec::new();
+    let mut live = false;
     let entries = match std::fs::read_dir(data_dir) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(matches),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((matches, false)),
         Err(e) => return Err(ServiceError::backend(format!("read reset directory: {e}"))),
     };
     for entry in entries {
@@ -139,11 +278,14 @@ fn redeem_reset_pins(
         if record.expiration_date < chrono::Utc::now() {
             std::fs::remove_file(&path)
                 .map_err(|e| ServiceError::backend(format!("remove expired reset: {e}")))?;
-        } else if normalize_pin(&record.pin) == entered {
-            matches.push((record.user_name, path));
+        } else {
+            live = true;
+            if pins_equal(&normalize_pin(&record.pin), &entered) {
+                matches.push((record.user_name, path));
+            }
         }
     }
-    Ok(matches)
+    Ok((matches, live))
 }
 
 /// The built-in provider, borrowing the user manager it belongs to for one
@@ -209,7 +351,25 @@ impl PasswordResetManager for DefaultPasswordResetProvider<'_> {
         // redemptions of one PIN reset the password once.
         let _guard = self.users.password_reset_lock().lock().await;
         let mut users_reset = Vec::new();
-        for (user_name, path) in redeem_reset_pins(dir, pin)? {
+        let (mut matches, live) = redeem_reset_pins(dir, pin)?;
+        {
+            let mut window = self
+                .users
+                .password_reset_failures()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !admit(
+                &mut window,
+                chrono::Utc::now(),
+                MAX_FAILED_REDEMPTIONS,
+                !matches.is_empty(),
+                live,
+                || purge_reset_pins(dir),
+            ) {
+                matches.clear();
+            }
+        }
+        for (user_name, path) in matches {
             let user = self
                 .users
                 .get_user_by_name(&user_name)
@@ -233,10 +393,11 @@ impl PasswordResetManager for DefaultPasswordResetProvider<'_> {
 #[cfg(test)]
 mod tests {
     use super::{
-        PASSWORD_RESET_PREFIX, SerializablePasswordReset, generate_reset_pin, issue_reset_pin,
-        normalize_pin, redeem_reset_pins,
+        FailureWindow, PASSWORD_RESET_PREFIX, SerializablePasswordReset, admit, generate_reset_pin,
+        issue_reset_pin, normalize_pin, on_miss, pins_equal, purge_reset_pins, redeem_reset_pins,
     };
     use ferrofin_model::users::ForgotPasswordAction;
+    use ferrofin_traits::error::ServiceError;
 
     #[test]
     fn reset_pin_format_and_normalization() {
@@ -267,12 +428,14 @@ mod tests {
         assert_eq!(file, expected);
         let record: SerializablePasswordReset =
             serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        let found = redeem_reset_pins(dir.path(), "wrong").unwrap();
+        let found = redeem_reset_pins(dir.path(), "wrong").unwrap().0;
         assert!(found.is_empty(), "{found:?}");
-        let found = redeem_reset_pins(dir.path(), "").unwrap();
+        let found = redeem_reset_pins(dir.path(), "").unwrap().0;
         assert!(found.is_empty(), "{found:?}");
         assert_eq!(
-            redeem_reset_pins(dir.path(), &record.pin.replace('-', "")).unwrap(),
+            redeem_reset_pins(dir.path(), &record.pin.replace('-', ""))
+                .unwrap()
+                .0,
             vec![("alice".to_owned(), file.clone())]
         );
         assert!(
@@ -307,7 +470,7 @@ mod tests {
         std::fs::write(&file, serde_json::to_vec(&record).unwrap()).unwrap();
 
         // Even with the correct pin, an expired record yields no match and is purged.
-        let found = redeem_reset_pins(dir.path(), "AA-BB-CC-DD").unwrap();
+        let found = redeem_reset_pins(dir.path(), "AA-BB-CC-DD").unwrap().0;
         assert!(found.is_empty(), "{found:?}");
         assert!(!file.exists());
     }
@@ -316,7 +479,125 @@ mod tests {
     fn redeem_on_missing_dir_is_empty() {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("does-not-exist");
-        let found = redeem_reset_pins(&missing, "AA-BB-CC-DD").unwrap();
+        let found = redeem_reset_pins(&missing, "AA-BB-CC-DD").unwrap().0;
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn pins_equal_compares_whole_values() {
+        assert!(pins_equal("AABBCCDD", "AABBCCDD"));
+        assert!(!pins_equal("AABBCCDD", "AABBCCDE"));
+        assert!(!pins_equal("AABBCCDD", "AABBCC"));
+        assert!(!pins_equal("AABBCC", "AABBCCDD"));
+        assert!(!pins_equal("", "A"));
+        assert!(pins_equal("", ""));
+    }
+
+    fn at(minutes: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::UNIX_EPOCH + chrono::Duration::minutes(minutes)
+    }
+
+    #[test]
+    fn failure_window_trips_at_cap_and_expires_after_a_pin_lifetime() {
+        let mut w = FailureWindow::default();
+        assert!(!w.record_miss(at(0), 3));
+        assert!(!w.record_miss(at(10), 3));
+        assert!(w.record_miss(at(29), 3), "inside the window");
+        let mut w = FailureWindow::default();
+        assert!(!w.record_miss(at(0), 3));
+        assert!(!w.record_miss(at(10), 3));
+        // 30 minutes after the first miss: a fresh window starts.
+        assert!(!w.record_miss(at(30), 3));
+        assert!(!w.record_miss(at(31), 3));
+        assert!(w.record_miss(at(32), 3));
+    }
+
+    #[test]
+    fn purge_runs_at_cap_and_count_restarts_only_when_it_succeeds() {
+        let mut w = FailureWindow::default();
+        let mut purges = 0;
+        for _ in 0..2 {
+            on_miss(&mut w, at(0), 3, || {
+                purges += 1;
+                Ok(())
+            });
+        }
+        assert_eq!(purges, 0);
+        // A failing purge keeps the count, so the next miss retries it.
+        on_miss(&mut w, at(0), 3, || {
+            purges += 1;
+            Err(ServiceError::backend("denied"))
+        });
+        on_miss(&mut w, at(0), 3, || {
+            purges += 1;
+            Ok(())
+        });
+        assert_eq!(purges, 2);
+        // The successful purge restarted the count.
+        on_miss(&mut w, at(0), 3, || {
+            purges += 1;
+            Ok(())
+        });
+        assert_eq!(purges, 2);
+    }
+
+    #[test]
+    fn capped_window_answers_a_match_like_a_miss_until_a_purge_succeeds() {
+        let mut w = FailureWindow::default();
+        let fail = || Err(ServiceError::backend("denied"));
+        for _ in 0..3 {
+            assert!(!admit(&mut w, at(0), 3, false, true, fail));
+        }
+        // The purge failed, so the window stays at the cap: a match is refused.
+        assert!(!admit(&mut w, at(1), 3, true, true, fail));
+        // A purge that works restarts the window.
+        assert!(!admit(&mut w, at(2), 3, true, true, || Ok(())));
+        assert!(admit(&mut w, at(3), 3, true, true, fail));
+        // An old count no longer blocks a match.
+        let mut w = FailureWindow::default();
+        for _ in 0..3 {
+            admit(&mut w, at(0), 3, false, true, fail);
+        }
+        assert!(admit(&mut w, at(30), 3, true, true, fail));
+    }
+
+    #[test]
+    fn purge_keeps_removing_after_a_failure_and_returns_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join(format!("{PASSWORD_RESET_PREFIX}a.json"));
+        let other = dir.path().join(format!("{PASSWORD_RESET_PREFIX}b.json"));
+        std::fs::write(&blocked, b"{}").unwrap();
+        std::fs::write(&other, b"{}").unwrap();
+        let result = super::purge_with(dir.path(), |path| {
+            if path == blocked {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                std::fs::remove_file(path)
+            }
+        });
+        assert!(result.is_err());
+        assert!(blocked.exists());
+        assert!(!other.exists(), "the other file is still removed");
+    }
+
+    #[test]
+    fn scan_reports_whether_a_live_record_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!redeem_reset_pins(dir.path(), "x").unwrap().1);
+        issue_reset_pin(dir.path(), "alice", Some("alice")).unwrap();
+        assert!(redeem_reset_pins(dir.path(), "x").unwrap().1);
+    }
+
+    #[test]
+    fn purge_removes_only_reset_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join(format!("{PASSWORD_RESET_PREFIX}x.json"));
+        let other = dir.path().join("other.json");
+        std::fs::write(&pin, b"{}").unwrap();
+        std::fs::write(&other, b"{}").unwrap();
+        purge_reset_pins(dir.path()).unwrap();
+        assert!(!pin.exists());
+        assert!(other.exists());
+        purge_reset_pins(&dir.path().join("missing")).unwrap();
     }
 }

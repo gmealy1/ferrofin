@@ -5413,14 +5413,14 @@ pub const VERIFIED: &[Verified] = &[
                RequiredString and body_parameter) → ferrofin-core user_manager.rs \
                redeem_password_reset_pin (UserManager.RedeemPasswordResetPin), redeem_with → \
                password_reset.rs \
-               DefaultPasswordResetProvider (redeem_reset_pins), change_password (which \
+               DefaultPasswordResetProvider (redeem_reset_pins, pins_equal, admit), change_password (which \
                writes the UserPasswordChanged activity entry). Compared: the [Required] \
                required string Pin (missing, null, empty and whitespace are 400s before the \
                action, with Jellyfin 12.4's \
                messages, measured), the body's forgotPasswordPinRequest entry when it fails \
                to bind (measured), every provider asked in order whether enabled or not, \
                the first success answered, an expired record deleted, the PIN compared \
-               ordinally with its dashes removed, the password set to the PIN as entered, \
+               ordinally (in constant time) with its dashes removed, the password set to the PIN as entered, \
                the UserPasswordChanged activity entry (UserPasswordChangedWithName in the \
                server's UICulture, gl-429), the record removed once the password \
                is saved, a record whose user is gone or that reads as null a 404, and no \
@@ -5436,6 +5436,13 @@ pub const VERIFIED: &[Verified] = &[
          unreadable record fails the request with nothing reset. Upstream resets each match as \
          it walks the directory, so the matches before the failing record (in directory \
          order) are applied and their files deleted. Jellyfin bug not ported.",
+            "A wrong PIN is counted while a PIN file is pending, and the count lasts one PIN \
+         lifetime (30 minutes) from its first miss. At MAX_FAILED_REDEMPTIONS (5) misses \
+         every pending PIN file is removed and the count restarts; while a removal is \
+         pending a matching PIN is answered like a miss. A successful redemption restarts \
+         the count and issuing a PIN does not. The PIN is compared in constant time. Every \
+         answer, wrong PIN or not, keeps its status and body. Upstream compares ordinally \
+         and has no limit, so a PIN can be guessed without end. Jellyfin bug not ported.",
             "The 404 (no provider redeemed the PIN) and 500 bodies are Ferrofin's error shape, \
          not upstream's. Fix path: gl-666.",
         ],
