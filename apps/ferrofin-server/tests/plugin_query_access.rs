@@ -601,3 +601,269 @@ async fn plugin_answers_match_rest_items_and_next_up_for_the_same_user() {
     let rest = h.rest_ids(&format!("/Shows/NextUp?userId={user}")).await;
     assert_eq!(h.plugin_next_up(&user).await, rest, "/Shows/NextUp");
 }
+
+// ---- attack cases ----
+
+impl Harness {
+    async fn plugin_next_up_limit(&self, user: &str, limit: u32) -> Vec<String> {
+        let cx = self.collaborators();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+        let user = user.to_owned();
+        let items = tokio::task::spawn_blocking(move || {
+            ferrofin_wasm::capabilities::next_up(&cx, deadline, &user, limit)
+        })
+        .await
+        .unwrap()
+        .expect("next-up");
+        items.into_iter().map(|i| norm(&i.id)).collect()
+    }
+
+    async fn post_ok(&self, uri: &str, body: Option<Value>) -> Value {
+        let (status, v) = call(&self.router, "POST", uri, Some(&self.admin), body).await;
+        assert!(status.is_success(), "{uri}: {status} {v}");
+        v
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_query_items_for_a_season_or_episode_of_a_hidden_series_lists_nothing() {
+    let h = boot().await;
+    let user = limited(&h).await;
+    let seasons = h.get("/Items?recursive=true&includeItemTypes=Season").await;
+    for s in seasons["Items"].as_array().unwrap() {
+        if s["SeriesName"] != "Show Bee" {
+            continue;
+        }
+        let mut q = query(Some(&user));
+        q.parent_id = Some(s["Id"].as_str().unwrap().to_owned());
+        if let Ok(found) = h.plugin_query(q).await {
+            assert!(found.is_empty(), "episodes of a hidden season: {found:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_query_items_with_a_collection_parent_keeps_to_visible_members() {
+    let h = boot().await;
+    let user = limited(&h).await;
+    let movies = h.ids("Movie").await;
+    let ids = format!("{},{}", movies["Alpha"], movies["Gamma"]);
+    let created = h
+        .post_ok(&format!("/Collections?name=Mixed&ids={ids}"), None)
+        .await;
+    let coll = created["Id"].as_str().unwrap().to_owned();
+    let rest = h
+        .rest_ids(&format!("/Items?userId={user}&parentId={coll}"))
+        .await;
+    assert!(!rest.contains(&norm(&movies["Gamma"])), "REST baseline {rest:?}");
+    let mut q = query(Some(&user));
+    q.parent_id = Some(coll.clone());
+    let found = h.plugin_query(q).await.unwrap_or_default();
+    assert!(!found.contains(&norm(&movies["Gamma"])), "{found:?}");
+    assert_eq!(found, rest);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_query_items_with_a_playlist_parent_keeps_to_visible_members() {
+    let h = boot().await;
+    let user = limited(&h).await;
+    let movies = h.ids("Movie").await;
+    let created = h
+        .post_ok(
+            "/Playlists",
+            Some(json!({
+                "Name": "Mix", "UserId": user, "MediaType": "Video",
+                "Ids": [movies["Alpha"], movies["Gamma"]],
+            })),
+        )
+        .await;
+    let list = created["Id"].as_str().unwrap().to_owned();
+    let mut q = query(Some(&user));
+    q.parent_id = Some(list.clone());
+    let found = h.plugin_query(q).await.unwrap_or_default();
+    assert!(!found.contains(&norm(&movies["Gamma"])), "{found:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_query_items_by_id_handles_duplicates_and_unknown_ids() {
+    let h = boot().await;
+    let user = limited(&h).await;
+    let movies = h.ids("Movie").await;
+    let mut q = query(Some(&user));
+    q.ids = vec![
+        movies["Alpha"].clone(),
+        movies["Alpha"].clone(),
+        movies["Gamma"].clone(),
+        "00000000-0000-0000-0000-000000000abc".to_owned(),
+    ];
+    let found = h.plugin_query(q).await.unwrap();
+    assert_eq!(found, norms(&[&movies["Alpha"]]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_query_items_filters_do_not_surface_hidden_items_the_user_favourited_or_played() {
+    let h = boot().await;
+    let user = h.create_user("viewer").await;
+    let movies = h.ids("Movie").await;
+    let gamma = movies["Gamma"].clone();
+    h.post_ok(&format!("/UserFavoriteItems/{gamma}?userId={user}"), None)
+        .await;
+    h.mark_played(&user, &gamma).await;
+    h.mark_played(&user, &movies["Alpha"]).await;
+    h.restrict_to(&user, &["Allowed", "ShowsA"]).await;
+    for tweak in 0..4 {
+        let mut q = query(Some(&user));
+        match tweak {
+            0 => q.is_favorite = Some(true),
+            1 => q.is_played = Some(true),
+            2 => q.search_term = Some("Gamma".to_owned()),
+            _ => q.sort_by = Some("DatePlayed".to_owned()),
+        }
+        let found = h.plugin_query(q).await.unwrap_or_default();
+        assert!(!found.contains(&norm(&gamma)), "variant {tweak}: {found:?}");
+    }
+    let mut q = query(Some(&user));
+    q.is_played = Some(true);
+    assert_eq!(
+        h.plugin_query(q).await.unwrap(),
+        norms(&[&movies["Alpha"]])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_query_items_follows_access_changes_between_calls() {
+    let h = boot().await;
+    let user = h.create_user("viewer").await;
+    let movies = h.ids("Movie").await;
+    let q = || {
+        let mut q = query(Some(&user));
+        q.kinds = vec!["Movie".to_owned()];
+        q
+    };
+    assert_eq!(h.plugin_query(q()).await.unwrap().len(), 4);
+    h.restrict_to(&user, &["Allowed"]).await;
+    assert_eq!(
+        h.plugin_query(q()).await.unwrap(),
+        norms(&[&movies["Alpha"], &movies["Epsilon"]])
+    );
+    h.restrict_to(&user, &["Allowed", "Hidden"]).await;
+    assert_eq!(h.plugin_query(q()).await.unwrap().len(), 4);
+    h.restrict_to(&user, &["Hidden"]).await;
+    assert_eq!(
+        h.plugin_query(q()).await.unwrap(),
+        norms(&[&movies["Gamma"], &movies["Delta"]])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_query_items_all_folders_user_still_obeys_parental_limits() {
+    let h = boot().await;
+    let user = h.create_user("kid").await;
+    h.set_policy(&user, |p| p["MaxParentalRating"] = json!(1))
+        .await;
+    let movies = h.ids("Movie").await;
+    let mut q = query(Some(&user));
+    q.kinds = vec!["Movie".to_owned()];
+    assert_eq!(
+        h.plugin_query(q).await.unwrap(),
+        norms(&[&movies["Epsilon"], &movies["Gamma"]])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_query_items_with_an_unknown_user_never_runs_unrestricted() {
+    let h = boot().await;
+    let _ = limited(&h).await;
+    let mut q = query(Some("00000000-0000-0000-0000-00000000dead"));
+    q.kinds = vec!["Movie".to_owned()];
+    if let Ok(found) = h.plugin_query(q).await {
+        assert!(found.is_empty(), "unknown user saw {found:?}");
+    }
+    let mut q = query(Some("not-a-guid"));
+    q.kinds = vec!["Movie".to_owned()];
+    if let Ok(found) = h.plugin_query(q).await {
+        assert!(found.is_empty(), "malformed user saw {found:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_query_items_for_a_disabled_user_stays_within_their_libraries() {
+    let h = boot().await;
+    let user = limited(&h).await;
+    h.set_policy(&user, |p| p["IsDisabled"] = json!(true)).await;
+    let movies = h.ids("Movie").await;
+    let mut q = query(Some(&user));
+    q.kinds = vec!["Movie".to_owned()];
+    if let Ok(found) = h.plugin_query(q).await {
+        assert!(!found.contains(&norm(&movies["Gamma"])), "{found:?}");
+        assert!(!found.contains(&norm(&movies["Delta"])), "{found:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_query_items_limit_and_sort_are_applied_after_access() {
+    let h = boot().await;
+    let user = limited(&h).await;
+    let movies = h.ids("Movie").await;
+    // Descending by name, Gamma/Epsilon/Delta/Alpha: the hidden Gamma would lead.
+    let mut q = query(Some(&user));
+    q.kinds = vec!["Movie".to_owned()];
+    q.sort_by = Some("SortName".to_owned());
+    q.sort_descending = true;
+    q.limit = Some(1);
+    assert_eq!(
+        h.plugin_query(q).await.unwrap(),
+        norms(&[&movies["Epsilon"]])
+    );
+    let mut q = query(Some(&user));
+    q.kinds = vec!["Movie".to_owned()];
+    q.sort_by = Some("SortName".to_owned());
+    q.limit = Some(2);
+    assert_eq!(
+        h.plugin_query(q).await.unwrap(),
+        norms(&[&movies["Alpha"], &movies["Epsilon"]])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_next_up_limit_is_applied_after_access() {
+    let h = boot().await;
+    let user = h.create_user("viewer").await;
+    let episodes = h
+        .get("/Items?recursive=true&includeItemTypes=Episode")
+        .await;
+    // Visible series watched first, hidden series most recently.
+    for series in ["Show Aye", "Show Bee"] {
+        for e in episodes["Items"].as_array().unwrap() {
+            if e["SeriesName"] == series && e["IndexNumber"] == 1 {
+                h.mark_played(&user, e["Id"].as_str().unwrap()).await;
+            }
+        }
+    }
+    h.restrict_to(&user, &["Allowed", "ShowsA"]).await;
+    let one = h.plugin_next_up_limit(&user, 1).await;
+    assert_eq!(one.len(), 1, "visible next-up crowded out by hidden: {one:?}");
+    let rest = h.rest_ids(&format!("/Shows/NextUp?userId={user}&limit=1")).await;
+    assert_eq!(one, rest);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_next_up_for_an_unknown_user_returns_nothing() {
+    let h = boot().await;
+    let _ = limited(&h).await;
+    let cx = h.collaborators();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    let r = tokio::task::spawn_blocking(move || {
+        ferrofin_wasm::capabilities::next_up(
+            &cx,
+            deadline,
+            "00000000-0000-0000-0000-00000000dead",
+            50,
+        )
+    })
+    .await
+    .unwrap();
+    if let Ok(items) = r {
+        assert!(items.is_empty(), "{}", items.len());
+    }
+}
