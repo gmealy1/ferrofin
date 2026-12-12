@@ -655,7 +655,10 @@ async fn plugin_query_items_with_a_collection_parent_keeps_to_visible_members() 
     let rest = h
         .rest_ids(&format!("/Items?userId={user}&parentId={coll}"))
         .await;
-    assert!(!rest.contains(&norm(&movies["Gamma"])), "REST baseline {rest:?}");
+    assert!(
+        !rest.contains(&norm(&movies["Gamma"])),
+        "REST baseline {rest:?}"
+    );
     let mut q = query(Some(&user));
     q.parent_id = Some(coll.clone());
     let found = h.plugin_query(q).await.unwrap_or_default();
@@ -724,10 +727,7 @@ async fn plugin_query_items_filters_do_not_surface_hidden_items_the_user_favouri
     }
     let mut q = query(Some(&user));
     q.is_played = Some(true);
-    assert_eq!(
-        h.plugin_query(q).await.unwrap(),
-        norms(&[&movies["Alpha"]])
-    );
+    assert_eq!(h.plugin_query(q).await.unwrap(), norms(&[&movies["Alpha"]]));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -842,8 +842,14 @@ async fn plugin_next_up_limit_is_applied_after_access() {
     }
     h.restrict_to(&user, &["Allowed", "ShowsA"]).await;
     let one = h.plugin_next_up_limit(&user, 1).await;
-    assert_eq!(one.len(), 1, "visible next-up crowded out by hidden: {one:?}");
-    let rest = h.rest_ids(&format!("/Shows/NextUp?userId={user}&limit=1")).await;
+    assert_eq!(
+        one.len(),
+        1,
+        "visible next-up crowded out by hidden: {one:?}"
+    );
+    let rest = h
+        .rest_ids(&format!("/Shows/NextUp?userId={user}&limit=1"))
+        .await;
     assert_eq!(one, rest);
 }
 
