@@ -542,7 +542,7 @@ fn query_items_inner(
             // the user may not open lists nothing, and named ids are cut to
             // the ones they may open (an emptied list must not become "no
             // id filter").
-            if enforce_access && !parent_is_visible(cx, deadline, &internal, &user)? {
+            if enforce_access && !scope_parent(cx, deadline, &mut internal, &user)? {
                 return Ok(Vec::new());
             }
             if enforce_access && !internal.item_ids.is_empty() {
@@ -562,8 +562,18 @@ fn query_items_inner(
         None => None,
     };
 
-    let entities = block_on_until(cx, deadline, cx.library.get_item_list(&internal))?
-        .map_err(|e| format!("item query failed: {e}"))?;
+    // A user's listing of a box set or playlist is its linked members, which
+    // only the folder-aware read resolves and scopes to the user's libraries.
+    let entities = if matches!(
+        internal.parent_type,
+        Some(BaseItemKind::BoxSet | BaseItemKind::Playlist)
+    ) {
+        internal.apply_folder_display_options = true;
+        block_on_until(cx, deadline, cx.library.query_items(&internal))?.map(|page| page.items)
+    } else {
+        block_on_until(cx, deadline, cx.library.get_item_list(&internal))?
+    }
+    .map_err(|e| format!("item query failed: {e}"))?;
 
     // Per-user enrichment: one batch read for all returned items.
     let user_data = match user_id {
@@ -587,13 +597,17 @@ fn query_items_inner(
         .collect())
 }
 
-/// Whether `user` may open the query's parent (true with no parent or one
-/// that does not exist). The same rule as the REST item routes: libraries and
-/// views use `is_item_visible`, anything else the standalone walk to its library.
-fn parent_is_visible(
+/// Checks the query's parent for `user` and hands it to the repository as
+/// the REST item routes do: the row and its kind travel on the query, so a
+/// box set's or playlist's linked members are scoped to the user's libraries
+/// like any other listing. `false` when the user may not open the parent.
+/// The rule is the REST one: libraries and views use `is_item_visible`,
+/// anything else the standalone walk to its library. No parent, or one that
+/// does not exist, passes.
+fn scope_parent(
     cx: &Collaborators,
     deadline: std::time::Instant,
-    query: &InternalItemsQuery,
+    query: &mut InternalItemsQuery,
     user: &ferrofin_db::entities::users::UserEntity,
 ) -> Result<bool, String> {
     if query.parent_id.is_nil() {
@@ -616,8 +630,13 @@ fn parent_is_visible(
             deadline,
             cx.library.is_item_visible_standalone(&parent, user),
         )?
-    };
-    visible.map_err(|e| format!("access check failed: {e}"))
+    }
+    .map_err(|e| format!("access check failed: {e}"))?;
+    if visible {
+        query.parent_type = serde_json::from_value(serde_json::Value::String(kind.to_owned())).ok();
+        query.parent_row = Some(Arc::new(parent));
+    }
+    Ok(visible)
 }
 
 /// Maps a WIT `sort-by` string onto the repository sort key.
