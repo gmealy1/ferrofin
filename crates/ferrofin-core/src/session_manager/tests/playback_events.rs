@@ -90,7 +90,7 @@ async fn a_stop_names_the_item_the_session_showed(
     );
     assert_eq!(
         started.lock().unwrap()[0]["Item"],
-        serde_json::json!({ "Id": item, "ExtraType": null })
+        serde_json::json!({ "Id": item, "ExtraType": null, "Type": "Movie" })
     );
     assert_eq!(progressed.lock().unwrap()[0]["MediaInfo"]["Name"], "Film");
     let stopped = &stopped.lock().unwrap()[0];
@@ -148,7 +148,7 @@ async fn a_stop_of_an_item_not_shown_carries_the_row_it_read() {
     );
     assert_eq!(
         stopped["Item"],
-        serde_json::json!({ "Id": item, "ExtraType": "ThemeSong" })
+        serde_json::json!({ "Id": item, "ExtraType": "ThemeSong", "Type": "Audio" })
     );
 }
 
@@ -249,6 +249,164 @@ async fn a_reports_own_item_is_the_events_media_info() {
     assert_eq!(idle["MediaInfo"]["Name"], "Client Title", "{idle}");
     assert_eq!(
         idle["Item"],
-        serde_json::json!({ "Id": song, "ExtraType": "ThemeSong" })
+        serde_json::json!({ "Id": song, "ExtraType": "ThemeSong", "Type": "Audio" })
     );
+}
+
+/// Starts a session on `device`, optionally reports transcoding info for it,
+/// then reports a start and a progress with `method`; returns the start and
+/// progress payloads.
+async fn transcoding_events(
+    device: &str,
+    info: Option<ferrofin_model::session::TranscodingInfo>,
+    method: ferrofin_model::session::PlayMethod,
+) -> (serde_json::Value, serde_json::Value) {
+    let db = test_db().await;
+    let (mgr, events) = manager_with_events(&db);
+    let started = record_event(&events, "PlaybackStart");
+    let progressed = record_event(&events, "PlaybackProgress");
+    let user = seed_named_user(&db, Uuid::new_v4(), "viewer").await;
+    let session_id = mgr
+        .log_session_activity("Web", "1.0", device, "TV", "e", Some(&user))
+        .await
+        .unwrap()
+        .id
+        .unwrap();
+    let item = Uuid::new_v4();
+    crate::test_support::seed_named_item(&db, item, BaseItemKind::Movie, "Film").await;
+    if let Some(info) = info {
+        mgr.report_transcoding_info(device, &info).await.unwrap();
+    }
+    mgr.on_playback_start(&PlaybackStartInfo {
+        session_id: Some(session_id.clone()),
+        item_id: item,
+        play_method: method,
+        ..PlaybackStartInfo::default()
+    })
+    .await
+    .unwrap();
+    mgr.on_playback_progress(
+        &PlaybackProgressInfo {
+            session_id: Some(session_id),
+            item_id: item,
+            play_method: method,
+            position_ticks: Some(10),
+            ..PlaybackProgressInfo::default()
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    let start = started.lock().unwrap()[0].clone();
+    let progress = progressed.lock().unwrap()[0].clone();
+    (start, progress)
+}
+
+fn info(
+    video: Option<&str>,
+    audio: Option<&str>,
+    video_direct: bool,
+) -> ferrofin_model::session::TranscodingInfo {
+    ferrofin_model::session::TranscodingInfo {
+        video_codec: video.map(str::to_owned),
+        audio_codec: audio.map(str::to_owned),
+        is_video_direct: video_direct,
+        is_audio_direct: false,
+        ..ferrofin_model::session::TranscodingInfo::default()
+    }
+}
+
+/// A Transcode report on a device with transcoding info carries it as
+/// `TranscodingInfo`, with Jellyfin's member names and both direct flags.
+#[tokio::test]
+async fn a_transcode_event_carries_the_codecs_and_direct_flags() {
+    use ferrofin_model::session::PlayMethod;
+    let (start, progress) = transcoding_events(
+        "dev-tc-both",
+        Some(info(Some("h264"), Some("aac"), false)),
+        PlayMethod::Transcode,
+    )
+    .await;
+    for event in [&start, &progress] {
+        assert_eq!(event["PlayMethod"], "Transcode", "{event}");
+        assert_eq!(
+            event["TranscodingInfo"],
+            serde_json::json!({
+                "VideoCodec": "h264", "AudioCodec": "aac",
+                "IsVideoDirect": false, "IsAudioDirect": false,
+            }),
+            "{event}"
+        );
+    }
+}
+
+/// A copied video stream shows `IsVideoDirect` true.
+#[tokio::test]
+async fn a_copied_video_stream_shows_is_video_direct() {
+    use ferrofin_model::session::PlayMethod;
+    let (start, _) = transcoding_events(
+        "dev-tc-copy",
+        Some(info(Some("h264"), Some("aac"), true)),
+        PlayMethod::Transcode,
+    )
+    .await;
+    assert_eq!(start["TranscodingInfo"]["IsVideoDirect"], true, "{start}");
+    assert_eq!(start["TranscodingInfo"]["IsAudioDirect"], false, "{start}");
+}
+
+/// A codec the info does not name is omitted, not null or empty.
+#[rstest]
+#[case::video_only(Some("hevc"), None)]
+#[case::audio_only(None, Some("opus"))]
+#[tokio::test]
+async fn only_the_named_codec_is_present(#[case] video: Option<&str>, #[case] audio: Option<&str>) {
+    use ferrofin_model::session::PlayMethod;
+    let (start, progress) = transcoding_events(
+        "dev-tc-one",
+        Some(info(video, audio, false)),
+        PlayMethod::Transcode,
+    )
+    .await;
+    for event in [&start, &progress] {
+        let reported = event["TranscodingInfo"].as_object().expect("info object");
+        assert_eq!(
+            reported.get("VideoCodec").and_then(|v| v.as_str()),
+            video,
+            "{event}"
+        );
+        assert_eq!(
+            reported.get("AudioCodec").and_then(|v| v.as_str()),
+            audio,
+            "{event}"
+        );
+    }
+}
+
+/// A session with no transcoding info has no `TranscodingInfo`.
+#[tokio::test]
+async fn a_session_without_transcoding_info_has_none() {
+    use ferrofin_model::session::PlayMethod;
+    let (start, progress) = transcoding_events("dev-tc-none", None, PlayMethod::Transcode).await;
+    for event in [&start, &progress] {
+        assert!(event.get("TranscodingInfo").is_none(), "{event}");
+    }
+}
+
+/// Stale info on the device never shows on a report that is not a Transcode.
+#[rstest]
+#[case::direct_play(ferrofin_model::session::PlayMethod::DirectPlay)]
+#[case::direct_stream(ferrofin_model::session::PlayMethod::DirectStream)]
+#[tokio::test]
+async fn a_non_transcode_event_has_no_transcoding_info(
+    #[case] method: ferrofin_model::session::PlayMethod,
+) {
+    let (start, progress) = transcoding_events(
+        "dev-tc-stale",
+        Some(info(Some("h264"), Some("aac"), false)),
+        method,
+    )
+    .await;
+    for event in [&start, &progress] {
+        assert!(event.get("TranscodingInfo").is_none(), "{event}");
+    }
 }

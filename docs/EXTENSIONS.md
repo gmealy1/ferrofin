@@ -648,6 +648,19 @@ Plugins receive server events (`LibraryChanged`, `PlaybackStart`, task completio
 through the `on-event` export via a bounded per-plugin queue
 (`FERROFIN_WASM_EVENT_QUEUE_CAPACITY`, default 256) — a slow guest loses events rather
 than slowing the server; the database, not the event stream, is the source of truth.
+
+The `PlaybackStart`, `PlaybackProgress` and `PlaybackStopped` payloads carry `SessionId`,
+`UserId`, `UserName`, `DeviceId`, `DeviceName`, `ClientName`, `ItemId`, `PositionTicks`,
+`PlayMethod`, `IsPaused`, `MediaInfo` and `Item` (`Id`, `ExtraType`, `Type`, the item's
+`BaseItemKind` name, and `IndexNumber` and `ParentIndexNumber`, the episode and season
+numbers or the track and disc for audio, each left out when the item has none). `PlayMethod` is `DirectPlay`, `DirectStream` or `Transcode`, and is the
+validated value, as in Jellyfin's events: a `Transcode` report with no transcoding job for
+its play session shows as `DirectPlay`. A stop carries the last reported method and pause
+state of the session, so its `PlayMethod` is `null` when the session reported no start or
+progress before it. When `PlayMethod` is `Transcode` and the session's device has transcoding
+info, `TranscodingInfo` holds Jellyfin's `VideoCodec` and `AudioCodec` (each left out when
+unknown), `IsVideoDirect` and `IsAudioDirect`; a stop carries the last values.
+
 `LibraryChanged` carries each batch of library changes the server announces (scans, metadata
 edits, deletions, playlists and collections), unfiltered by user, `LibraryUpdateDuration`
 seconds after the batch's first change, as Jellyfin's `LibraryChangedNotifier` sends its

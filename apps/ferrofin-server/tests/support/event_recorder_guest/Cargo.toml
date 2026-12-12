@@ -1,0 +1,23 @@
+# Test guest for the server's playback event tests: records every event it
+# receives into its state store and serves the log back over its web route.
+# Built from source by the test (needs the wasm32-wasip2 target); never committed
+# as a binary. A toolchain island, like examples/wasm-hello.
+[package]
+name = "event-recorder-guest"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen = "0.63"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

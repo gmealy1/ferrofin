@@ -406,7 +406,8 @@ impl SessionInfo {
 /// plays. Copied out by [`FerrofinSessionManager::playback_session`] in place
 /// of a clone of the whole [`SessionInfo`] (capabilities with any device
 /// profile, and transcoding info), which a client reporting progress every
-/// few seconds would pay on each report.
+/// few seconds would pay on each report. The transcoding it keeps is only
+/// what the event payload names ([`PlaybackTranscoding`]).
 struct PlaybackSession {
     id: String,
     user_id: Uuid,
@@ -419,6 +420,46 @@ struct PlaybackSession {
     application_version: Option<String>,
     /// The item the session shows as playing, shared with the session.
     now_playing_item: Option<Arc<NowPlayingItem>>,
+    /// What the session reported last (C# `PlayState`), before the report
+    /// being handled: a stop carries no play method or pause flag of its own.
+    play_state: PlayerStateInfo,
+    /// The session's device's transcoding, when it has any.
+    transcoding: Option<PlaybackTranscoding>,
+}
+
+/// The members of the session's `TranscodingInfo` a playback event carries.
+struct PlaybackTranscoding {
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
+    is_video_direct: bool,
+    is_audio_direct: bool,
+}
+
+impl PlaybackTranscoding {
+    fn of(info: &TranscodingInfo) -> Self {
+        Self {
+            video_codec: info.video_codec.clone(),
+            audio_codec: info.audio_codec.clone(),
+            is_video_direct: info.is_video_direct,
+            is_audio_direct: info.is_audio_direct,
+        }
+    }
+
+    /// The event's `TranscodingInfo` object, with Jellyfin's member names;
+    /// a codec the info does not name is left out.
+    fn to_json(&self) -> serde_json::Value {
+        let mut object = serde_json::json!({
+            "IsVideoDirect": self.is_video_direct,
+            "IsAudioDirect": self.is_audio_direct,
+        });
+        if let Some(codec) = &self.video_codec {
+            object["VideoCodec"] = codec.as_str().into();
+        }
+        if let Some(codec) = &self.audio_codec {
+            object["AudioCodec"] = codec.as_str().into();
+        }
+        object
+    }
 }
 
 impl PlaybackSession {
@@ -507,6 +548,11 @@ impl PlaybackSession {
             device_name: session.device_name.clone(),
             application_version: session.application_version.clone(),
             now_playing_item: session.now_playing_item.clone(),
+            play_state: session.play_state.clone(),
+            transcoding: session
+                .transcoding_info
+                .as_ref()
+                .map(PlaybackTranscoding::of),
         }
     }
 }
@@ -2042,6 +2088,8 @@ impl SessionManager for FerrofinSessionManager {
             info.position_ticks,
             media_info.as_ref(),
             library_item.as_ref(),
+            Some(info.play_method),
+            info.is_paused,
         );
         let _ = self.event_manager.publish("PlaybackStart", &payload).await;
         self.raise(SessionEvent::PlaybackStart);
@@ -2133,6 +2181,8 @@ impl SessionManager for FerrofinSessionManager {
             info.position_ticks,
             media_info.as_ref(),
             library_item.as_ref(),
+            Some(info.play_method),
+            info.is_paused,
         );
         let _ = self
             .event_manager
@@ -2250,6 +2300,8 @@ impl SessionManager for FerrofinSessionManager {
             info.position_ticks,
             media_info.as_ref(),
             library_item.as_ref(),
+            session.play_state.play_method,
+            session.play_state.is_paused,
         );
         let _ = self
             .event_manager
@@ -3298,8 +3350,10 @@ fn playback_event_payload(
     position_ticks: Option<i64>,
     media_info: Option<&serde_json::Value>,
     library_item: Option<&serde_json::Value>,
+    play_method: Option<PlayMethod>,
+    is_paused: bool,
 ) -> String {
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "SessionId": session.id,
         "UserId": session.user_id,
         "UserName": session.user_name,
@@ -3309,8 +3363,19 @@ fn playback_event_payload(
         "PositionTicks": position_ticks,
         "MediaInfo": media_info,
         "Item": library_item,
-    })
-    .to_string()
+        "DeviceId": session.device_id,
+        "PlayMethod": play_method,
+        "IsPaused": is_paused,
+    });
+    // `TranscodingInfo` only for a transcode: any other report has cleared
+    // the device's info (C# `ClearTranscodingInfo`), and a stop keeps the
+    // session's last values.
+    if play_method == Some(PlayMethod::Transcode)
+        && let Some(transcoding) = &session.transcoding
+    {
+        payload["TranscodingInfo"] = transcoding.to_json();
+    }
+    payload.to_string()
 }
 
 /// A playback event's `MediaInfo`, from the row the report read: the
@@ -3341,12 +3406,23 @@ fn reported_media_info(item: &BaseItemDto) -> serde_json::Value {
 
 /// A playback event's `Item`, the library item (C# `eventArgs.Item`): the
 /// members the activity loggers read, its id for the entry's `ItemId` and its
-/// `ExtraType` for `IsThemeMedia`.
+/// `ExtraType` for `IsThemeMedia`, its `Type` (the `BaseItemKind` name) and its
+/// `IndexNumber` and `ParentIndexNumber` when set.
 fn playback_library_item(row: &BaseItemEntity) -> serde_json::Value {
-    serde_json::json!({
+    let mut item = serde_json::json!({
         "Id": Uuid::parse_str(&row.id).ok(),
         "ExtraType": row.extra_type.and_then(crate::dto_service::extra_type_from_disc),
-    })
+        "Type": crate::item_type_lookup::kind_from_type_name(&row.type_),
+    });
+    // The episode and season numbers (track and disc for audio), left out
+    // when the row has none.
+    if let Some(number) = row.index_number {
+        item["IndexNumber"] = number.into();
+    }
+    if let Some(number) = row.parent_index_number {
+        item["ParentIndexNumber"] = number.into();
+    }
+    item
 }
 
 #[cfg(test)]

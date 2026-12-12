@@ -905,7 +905,7 @@ async fn root_parent_case(aggregate: bool) {
                 .await;
             match found["Items"][0]["ParentId"].as_str() {
                 Some(p) => {
-                    current = p.to_owned();
+                    p.clone_into(&mut current);
                     top = current.clone();
                 }
                 None => break,
@@ -921,7 +921,7 @@ async fn root_parent_case(aggregate: bool) {
             norm(&root_id),
             "aggregate differs from the user root"
         );
-        vec![parent.to_owned()]
+        vec![parent]
     } else {
         vec![root_id]
     };
