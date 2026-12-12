@@ -483,6 +483,17 @@ pub fn query_items(
     deadline: std::time::Instant,
     query: &ItemQuery,
 ) -> Result<Vec<ItemSummary>, String> {
+    query_items_inner(cx, deadline, query, true)
+}
+
+/// [`query_items`], with the user's library-access gate optional: `next-up`
+/// re-fetches ids its manager already limited to the user's libraries.
+fn query_items_inner(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    query: &ItemQuery,
+    enforce_access: bool,
+) -> Result<Vec<ItemSummary>, String> {
     let mut internal = InternalItemsQuery::default();
     for kind in &query.kinds {
         let parsed: BaseItemKind = serde_json::from_value(serde_json::Value::String(kind.clone()))
@@ -526,7 +537,26 @@ pub fn query_items(
             let user = block_on_until(cx, deadline, cx.users.get_user_by_id(uid))?
                 .map_err(|e| format!("user lookup failed: {e}"))?
                 .ok_or_else(|| format!("no such user {uid}"))?;
-            internal.set_user(Arc::new(user));
+            let user = Arc::new(user);
+            // Library access is a boundary here as on `GET /Items`: a parent
+            // the user may not open lists nothing, and named ids are cut to
+            // the ones they may open (an emptied list must not become "no
+            // id filter").
+            if enforce_access && !parent_is_visible(cx, deadline, &internal, &user)? {
+                return Ok(Vec::new());
+            }
+            if enforce_access && !internal.item_ids.is_empty() {
+                internal.item_ids = block_on_until(
+                    cx,
+                    deadline,
+                    cx.library.get_visible_item_ids(&internal.item_ids, &user),
+                )?
+                .map_err(|e| format!("access check failed: {e}"))?;
+                if internal.item_ids.is_empty() {
+                    return Ok(Vec::new());
+                }
+            }
+            internal.set_user(user);
             Some(uid)
         }
         None => None,
@@ -555,6 +585,39 @@ pub fn query_items(
             summarize(&e, ud)
         })
         .collect())
+}
+
+/// Whether `user` may open the query's parent (true with no parent or one
+/// that does not exist). The same rule as the REST item routes: libraries and
+/// views use `is_item_visible`, anything else the standalone walk to its library.
+fn parent_is_visible(
+    cx: &Collaborators,
+    deadline: std::time::Instant,
+    query: &InternalItemsQuery,
+    user: &ferrofin_db::entities::users::UserEntity,
+) -> Result<bool, String> {
+    if query.parent_id.is_nil() {
+        return Ok(true);
+    }
+    let Some(parent) = block_on_until(cx, deadline, cx.library.get_item_by_id(query.parent_id))?
+        .map_err(|e| format!("parent lookup failed: {e}"))?
+    else {
+        return Ok(true);
+    };
+    let kind = parent.type_.rsplit('.').next().unwrap_or(&parent.type_);
+    let visible = if matches!(
+        kind,
+        "CollectionFolder" | "UserView" | "UserRootFolder" | "AggregateFolder"
+    ) {
+        block_on_until(cx, deadline, cx.library.is_item_visible(&parent, user))?
+    } else {
+        block_on_until(
+            cx,
+            deadline,
+            cx.library.is_item_visible_standalone(&parent, user),
+        )?
+    };
+    visible.map_err(|e| format!("access check failed: {e}"))
 }
 
 /// Maps a WIT `sort-by` string onto the repository sort key.
@@ -639,7 +702,7 @@ pub fn next_up(
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let ordered = query_items(
+    let ordered = query_items_inner(
         cx,
         deadline,
         &ItemQuery {
@@ -656,6 +719,7 @@ pub fn next_up(
             sort_descending: false,
             ids: ids.clone(),
         },
+        false,
     )?;
     // Restore NextUp's ordering (the id-fetch does not preserve it).
     let by_id: std::collections::HashMap<String, ItemSummary> =
