@@ -683,8 +683,12 @@ async fn plugin_query_items_with_a_playlist_parent_keeps_to_visible_members() {
     let list = created["Id"].as_str().unwrap().to_owned();
     let mut q = query(Some(&user));
     q.parent_id = Some(list.clone());
-    let found = h.plugin_query(q).await.unwrap_or_default();
-    assert!(!found.contains(&norm(&movies["Gamma"])), "{found:?}");
+    let found = h.plugin_query(q).await.expect("playlist parent answers");
+    let rest = h
+        .rest_ids(&format!("/Items?userId={user}&parentId={list}"))
+        .await;
+    assert_eq!(rest, norms(&[&movies["Alpha"]]), "REST baseline");
+    assert_eq!(found, rest, "visible member listed, hidden one not");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -872,4 +876,54 @@ async fn plugin_next_up_for_an_unknown_user_returns_nothing() {
     if let Ok(items) = r {
         assert!(items.is_empty(), "{}", items.len());
     }
+}
+
+async fn root_parent_case(aggregate: bool) {
+    let h = boot().await;
+    let user = limited(&h).await;
+    let root = h.get(&format!("/Users/{user}/Items/Root")).await;
+    let root_id = root["Id"].as_str().unwrap().to_owned();
+    let parents = if aggregate {
+        // The physical root is the parent of a library's own folder.
+        let lib = h.library_id("Allowed").await;
+        let found = h.get(&format!("/Items?ids={lib}&fields=ParentId")).await;
+        let parent = found["Items"][0]["ParentId"]
+            .as_str()
+            .expect("library has a parent");
+        vec![parent.to_owned()]
+    } else {
+        vec![root_id]
+    };
+    let hidden = [h.library_id("Hidden").await, h.library_id("ShowsB").await];
+    for parent in parents {
+        let rest = h
+            .rest_ids(&format!("/Items?userId={user}&parentId={parent}"))
+            .await;
+        for id in &hidden {
+            assert!(!rest.contains(&norm(id)), "REST baseline {rest:?}");
+        }
+        let mut q = query(Some(&user));
+        q.parent_id = Some(parent.clone());
+        let found = h.plugin_query(q).await.unwrap_or_default();
+        assert_eq!(found, rest, "parent {parent}");
+        assert!(!found.is_empty(), "the user's libraries are listed");
+        // Administrators still see every library.
+        let admin_id = h.get("/Users/Me").await["Id"].as_str().unwrap().to_owned();
+        let mut q = query(Some(&admin_id));
+        q.parent_id = Some(parent.clone());
+        let all = h.plugin_query(q).await.unwrap_or_default();
+        for id in &hidden {
+            assert!(all.contains(&norm(id)), "admin lost a library: {all:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_query_items_with_the_user_root_parent_lists_only_the_users_libraries() {
+    root_parent_case(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_query_items_with_the_aggregate_root_parent_lists_only_the_users_libraries() {
+    root_parent_case(true).await;
 }
