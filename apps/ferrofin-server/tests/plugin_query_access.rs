@@ -884,12 +884,43 @@ async fn root_parent_case(aggregate: bool) {
     let root = h.get(&format!("/Users/{user}/Items/Root")).await;
     let root_id = root["Id"].as_str().unwrap().to_owned();
     let parents = if aggregate {
-        // The physical root is the parent of a library's own folder.
-        let lib = h.library_id("Allowed").await;
-        let found = h.get(&format!("/Items?ids={lib}&fields=ParentId")).await;
-        let parent = found["Items"][0]["ParentId"]
+        // The physical root: walk ParentId up from a library's media folder
+        // until the folder above the user root.
+        let folders = h
+            .get("/Items?recursive=true&includeItemTypes=Folder&fields=ParentId,Path")
+            .await;
+        let mut current = folders["Items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["Path"].as_str().is_some_and(|p| p.ends_with("/movies")))
+            .expect("media folder")["ParentId"]
             .as_str()
-            .expect("library has a parent");
+            .expect("media folder parent")
+            .to_owned();
+        let mut top = current.clone();
+        for _ in 0..8 {
+            let found = h
+                .get(&format!("/Items?ids={current}&fields=ParentId"))
+                .await;
+            match found["Items"][0]["ParentId"].as_str() {
+                Some(p) => {
+                    current = p.to_owned();
+                    top = current.clone();
+                }
+                None => break,
+            }
+        }
+        let parent = if norm(&top) == norm(&root_id) {
+            current
+        } else {
+            top
+        };
+        assert_ne!(
+            norm(&parent),
+            norm(&root_id),
+            "aggregate differs from the user root"
+        );
         vec![parent.to_owned()]
     } else {
         vec![root_id]
@@ -926,4 +957,24 @@ async fn plugin_query_items_with_the_user_root_parent_lists_only_the_users_libra
 #[tokio::test(flavor = "multi_thread")]
 async fn plugin_query_items_with_the_aggregate_root_parent_lists_only_the_users_libraries() {
     root_parent_case(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn plugin_query_items_with_a_root_parent_and_filters_answers_as_without_a_parent() {
+    let h = boot().await;
+    let user = limited(&h).await;
+    let root_id = h.get(&format!("/Users/{user}/Items/Root")).await["Id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for played in [None, Some(false)] {
+        let mut base = query(Some(&user));
+        base.kinds = vec!["Movie".to_owned()];
+        base.is_played = played;
+        let expected = h.plugin_query(base.clone()).await.unwrap();
+        assert_eq!(expected.len(), 2, "no-parent baseline {expected:?}");
+        let mut q = base;
+        q.parent_id = Some(root_id.clone());
+        assert_eq!(h.plugin_query(q).await.unwrap(), expected, "{played:?}");
+    }
 }
