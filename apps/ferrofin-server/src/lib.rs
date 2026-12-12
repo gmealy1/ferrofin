@@ -1716,7 +1716,8 @@ async fn transform_web_file(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if req.method() == axum::http::Method::GET
+    let head = req.method() == axum::http::Method::HEAD;
+    if (req.method() == axum::http::Method::GET || head)
         // A directory request IS the index request: jellyfin-web is an SPA
         // that browsers always enter at `/web/` (deep links are hash
         // fragments), so the bare directory must run the index.html
@@ -1772,6 +1773,8 @@ async fn transform_web_file(
             {
                 return (axum::http::StatusCode::NOT_MODIFIED, validators).into_response();
             }
+            // HEAD builds GET's response whole; the server drops the body, so
+            // every header (length, encoding, validators) matches GET's.
             return (
                 [(axum::http::header::CONTENT_TYPE, web_file_mime(rel))],
                 validators,

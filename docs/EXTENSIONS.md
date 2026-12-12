@@ -428,7 +428,8 @@ plugins like Home Screen Sections possible):
   matching `/web` files while the plugin is enabled (capped: 16 per plugin, 256 KiB per
   text; a blank search is refused, and a transform that would grow a file by more than
   256 KiB leaves it unchanged). This is how a plugin injects its client-side hooks into
-  jellyfin-web.
+  jellyfin-web. The host replaces every occurrence of `search` in a file, not only the
+  first; `HEAD` on a transformed file reports the transformed length and ETag.
 
 Plugins can also act as **metadata and artwork providers**. A plugin's `metadata-lookup`
 export is a **remote metadata provider folded at its configured rank**, exactly like the
