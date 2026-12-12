@@ -642,6 +642,11 @@ fn scope_parent(
     }
     if matches!(kind, "UserRootFolder" | "AggregateFolder") {
         query.set_parent(None);
+        // As `GET /Items`: only an unfiltered browse is the plain listing of
+        // the user's libraries; a filtered one is the no-parent query.
+        if query.has_filters() {
+            return Ok(Some(false));
+        }
         query.user_root_children = !query.recursive && query.item_ids.is_empty();
         return Ok(Some(true));
     }
