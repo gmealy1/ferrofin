@@ -529,6 +529,7 @@ fn query_items_inner(
     }
     // A user-scoped query applies the user's parental limits and unlocks
     // the per-user summary fields below.
+    let mut use_folder_read = false;
     let user_id: Option<Uuid> = match query.user_id.as_deref().filter(|u| !u.is_empty()) {
         Some(raw) => {
             let uid: Uuid = raw
@@ -542,8 +543,11 @@ fn query_items_inner(
             // the user may not open lists nothing, and named ids are cut to
             // the ones they may open (an emptied list must not become "no
             // id filter").
-            if enforce_access && !scope_parent(cx, deadline, &mut internal, &user)? {
-                return Ok(Vec::new());
+            if enforce_access {
+                match scope_parent(cx, deadline, &mut internal, &user)? {
+                    None => return Ok(Vec::new()),
+                    Some(folder_read) => use_folder_read = folder_read,
+                }
             }
             if enforce_access && !internal.item_ids.is_empty() {
                 internal.item_ids = block_on_until(
@@ -562,12 +566,10 @@ fn query_items_inner(
         None => None,
     };
 
-    // A user's listing of a box set or playlist is its linked members, which
-    // only the folder-aware read resolves and scopes to the user's libraries.
-    let entities = if matches!(
-        internal.parent_type,
-        Some(BaseItemKind::BoxSet | BaseItemKind::Playlist)
-    ) {
+    // A user's browse of a folder is the folder-aware read `GET /Items`
+    // runs: it resolves a box set's or playlist's linked members and the
+    // user root's libraries, each scoped to what the user may open.
+    let entities = if use_folder_read {
         internal.apply_folder_display_options = true;
         block_on_until(cx, deadline, cx.library.query_items(&internal))?.map(|page| page.items)
     } else {
@@ -603,20 +605,23 @@ fn query_items_inner(
 /// like any other listing. `false` when the user may not open the parent.
 /// The rule is the REST one: libraries and views use `is_item_visible`,
 /// anything else the standalone walk to its library. No parent, or one that
-/// does not exist, passes.
+/// does not exist, passes. The user root and the aggregate root are browsed
+/// as the user root (the user's own libraries), as `GET /Items` does.
+/// `Some(true)` when the folder-aware read must answer (a container or root
+/// parent), `None` when the user may not open the parent.
 fn scope_parent(
     cx: &Collaborators,
     deadline: std::time::Instant,
     query: &mut InternalItemsQuery,
     user: &ferrofin_db::entities::users::UserEntity,
-) -> Result<bool, String> {
+) -> Result<Option<bool>, String> {
     if query.parent_id.is_nil() {
-        return Ok(true);
+        return Ok(Some(false));
     }
     let Some(parent) = block_on_until(cx, deadline, cx.library.get_item_by_id(query.parent_id))?
         .map_err(|e| format!("parent lookup failed: {e}"))?
     else {
-        return Ok(true);
+        return Ok(Some(false));
     };
     let kind = parent.type_.rsplit('.').next().unwrap_or(&parent.type_);
     let visible = if matches!(
@@ -632,11 +637,21 @@ fn scope_parent(
         )?
     }
     .map_err(|e| format!("access check failed: {e}"))?;
-    if visible {
-        query.parent_type = serde_json::from_value(serde_json::Value::String(kind.to_owned())).ok();
-        query.parent_row = Some(Arc::new(parent));
+    if !visible {
+        return Ok(None);
     }
-    Ok(visible)
+    if matches!(kind, "UserRootFolder" | "AggregateFolder") {
+        query.set_parent(None);
+        query.user_root_children = !query.recursive && query.item_ids.is_empty();
+        return Ok(Some(true));
+    }
+    query.parent_type = serde_json::from_value(serde_json::Value::String(kind.to_owned())).ok();
+    let container = matches!(
+        query.parent_type,
+        Some(BaseItemKind::BoxSet | BaseItemKind::Playlist)
+    );
+    query.parent_row = Some(Arc::new(parent));
+    Ok(Some(container))
 }
 
 /// Maps a WIT `sort-by` string onto the repository sort key.
