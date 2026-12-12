@@ -1,6 +1,12 @@
 
 # cargo-vet audits file
 
+[[audits.ecdsa]]
+who = "Ferrofin fork maintainers"
+criteria = "safe-to-deploy"
+delta = "0.17.0 -> 0.17.1"
+notes = "Read the full non-test diff (src/hazmat.rs, lib.rs, recovery.rs, dev.rs, Cargo.toml, CHANGELOG.md). Security fix: message digests are now converted with the FIPS 186-5 bits2int rule (leftmost bits, then right shift for orders that are not a multiple of 8 bits, e.g. P-521) in signing, verification and public-key recovery, replacing the byte-wise conversion. Also hex signature parsing uses split_at_checked, so invalid Unicode returns an error instead of panicking. Other changes are manifest only (MSRV 1.87, elliptic-curve 0.14.2, dev feature enables der). No unsafe code, no build script, no I/O, no new runtime dependencies. Delta base is the 0.17.0 exemption, kept as the base (0.17.0 itself was never audited). Published from the RustCrypto/signatures GitHub release workflow (crates.io trusted publishing); the crate is owned by the RustCrypto signatures team and the user tarcieri."
+
 [[audits.pin-project-lite]]
 who = "Ferrofin fork maintainers"
 criteria = "safe-to-deploy"
