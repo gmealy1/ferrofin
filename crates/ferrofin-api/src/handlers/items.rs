@@ -784,6 +784,12 @@ pub(crate) async fn get_items(
             || internal.parent_type == Some(BaseItemKind::UserRootFolder))
         && internal.has_filters()
     {
+        // The recursive, parent-less query is already scoped to the user's
+        // libraries; the user root kept as the parent would match no
+        // ancestor. The physical root is a plain folder in Jellyfin: a
+        // non-recursive request lists its children (the user's views),
+        // filtered; a recursive one answers as the parent-less query.
+        internal.set_parent(None);
         internal.recursive = true;
         internal.user_root_children = false;
     }
